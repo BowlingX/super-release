@@ -45,14 +45,19 @@ pub enum Head {
     BranchTip,
     /// A pull-request head previewed against the release branch. That branch's
     /// tip, when it resolves, carries releases HEAD may not contain yet.
-    Preview { release_tip: Option<git2::Oid> },
+    Preview {
+        release_tip: Option<git2::Oid>,
+        /// Plan only the packages that would still be released if this commit
+        /// had been their last release.
+        since: Option<git2::Oid>,
+    },
 }
 
 impl Head {
     fn release_tip(self) -> Option<git2::Oid> {
         match self {
             Head::BranchTip => None,
-            Head::Preview { release_tip } => release_tip,
+            Head::Preview { release_tip, .. } => release_tip,
         }
     }
 }
@@ -69,6 +74,11 @@ pub fn determine_releases(
     branch_ctx: &BranchContext,
     head: Head,
 ) -> Result<Vec<PackageRelease>> {
+    // Nothing would bound the walk.
+    if packages.is_empty() {
+        return Ok(Vec::new());
+    }
+
     let pkg_pairs: Vec<(String, bool)> = packages
         .iter()
         .map(|p| (p.name.clone(), p.is_root))
@@ -103,19 +113,23 @@ pub fn determine_releases(
         release_tip.and(head_oid),
     );
 
+    // Newest first, as `filter_reverted_commits` needs them.
+    let unreleased = |pkg: &Package, tag_info: &PkgTagInfo, except: Option<&git::CommitSet>| {
+        pkg_commit_indices
+            .get(pkg.name.as_str())
+            .into_iter()
+            .flatten()
+            .filter(|&&i| scope.is_unreleased(&walk, i, tag_info))
+            .filter(|&&i| except.is_none_or(|set| !walk.contains(set, i)))
+            .map(|&i| walk.commits[i].clone())
+            .collect::<Vec<_>>()
+    };
+
     let releases: Vec<Option<PackageRelease>> = packages
         .par_iter()
         .zip(tag_infos.par_iter())
         .map(|(pkg, tag_info)| {
-            let pkg_commits: Vec<ConventionalCommit> = pkg_commit_indices
-                .get(pkg.name.as_str())
-                .map(|idxs| {
-                    idxs.iter()
-                        .filter(|&&i| scope.is_unreleased(&walk, i, tag_info))
-                        .map(|&i| walk.commits[i].clone())
-                        .collect()
-                })
-                .unwrap_or_default();
+            let pkg_commits = unreleased(pkg, tag_info, None);
             plan_release(pkg, tag_info, pkg_commits, &tag_index, branch_ctx, head)
         })
         .collect::<Result<Vec<_>>>()?;
@@ -125,7 +139,64 @@ pub fn determine_releases(
     propagate_to_dependents(&mut releases, packages, &tag_infos, &tag_index, branch_ctx)?;
     check_prerelease_plan(&releases, &tag_index, branch_ctx, head)?;
 
+    if let Head::Preview {
+        since: Some(since), ..
+    } = head
+        && let Some(head_oid) = head_oid
+    {
+        let contained = walk.shared_history(repo, since, head_oid)?;
+        let news = packages_with_news(
+            &releases,
+            packages,
+            &tag_infos,
+            &tag_index,
+            branch_ctx,
+            |pkg, tag_info| unreleased(pkg, tag_info, Some(&contained)),
+        )?;
+        releases.retain(|r| news.contains(r.package_name.as_str()));
+    }
+
     Ok(releases)
+}
+
+/// The packages whose `new_commits` call for a release, in the plan or not, and
+/// the dependents that follow them. Reverts are matched within the new commits
+/// only: undoing an older one is news.
+fn packages_with_news<'a>(
+    releases: &[PackageRelease],
+    packages: &'a [Package],
+    tag_infos: &[PkgTagInfo],
+    tag_index: &git::TagIndex,
+    branch_ctx: &BranchContext,
+    new_commits: impl Fn(&Package, &PkgTagInfo) -> Vec<ConventionalCommit>,
+) -> Result<HashSet<&'a str>> {
+    let mut queue: Vec<usize> = (0..packages.len())
+        .filter(|&i| {
+            !outside_maintenance_range(&tag_infos[i], branch_ctx)
+                && crate::commit::filter_reverted_commits(new_commits(&packages[i], &tag_infos[i]))
+                    .iter()
+                    .any(|c| c.bump > BumpLevel::None)
+        })
+        .collect();
+
+    let planned: HashSet<&str> = releases.iter().map(|r| r.package_name.as_str()).collect();
+    let reverse_deps = reverse_dependencies(packages);
+    let mut news = HashSet::new();
+    while let Some(i) = queue.pop() {
+        let name = packages[i].name.as_str();
+        if !news.insert(name) {
+            continue;
+        }
+        for &dep in reverse_deps.get(name).into_iter().flatten() {
+            let pkg = &packages[dep];
+            if planned.contains(pkg.name.as_str())
+                || cascaded_version(pkg, &tag_infos[dep], tag_index, branch_ctx)?.is_ok()
+            {
+                queue.push(dep);
+            }
+        }
+    }
+    Ok(news)
 }
 
 /// The version a package is at and the commit that bounds what it has released.
@@ -278,11 +349,10 @@ impl ReleaseScope {
                 .collect()
         };
         ReleaseScope {
-            head: preview_head
-                .map(|oid| walk.reachable_from(oid).unwrap_or_else(|| walk.empty_set())),
+            head: preview_head.map(|oid| walk.reachable_from(&[oid])),
             released: cutoffs(false)
                 .into_par_iter()
-                .filter_map(|oid| Some((oid, walk.reachable_from(oid)?)))
+                .map(|oid| (oid, walk.reachable_from(&[oid])))
                 .collect(),
             introduced: cutoffs(true)
                 .into_par_iter()
@@ -320,11 +390,7 @@ fn plan_release(
     branch_ctx: &BranchContext,
     head: Head,
 ) -> Result<Option<PackageRelease>> {
-    // On maintenance branches, skip packages whose version is outside the range.
-    if branch_ctx.maintenance
-        && let Some(ref range) = branch_ctx.maintenance_range
-        && !version_in_maintenance_range(&tag_info.current_version, range)
-    {
+    if outside_maintenance_range(tag_info, branch_ctx) {
         return Ok(None);
     }
 
@@ -435,6 +501,42 @@ fn check_prerelease_plan(
     Ok(())
 }
 
+/// Per package, the indices of the packages that depend on it.
+fn reverse_dependencies(packages: &[Package]) -> HashMap<&str, Vec<usize>> {
+    let mut reverse_deps: HashMap<&str, Vec<usize>> = HashMap::new();
+    for (i, pkg) in packages.iter().enumerate() {
+        for dep_name in pkg.local_dependencies.keys() {
+            reverse_deps.entry(dep_name.as_str()).or_default().push(i);
+        }
+    }
+    reverse_deps
+}
+
+/// The version a dependency update releases a dependent at, or why it doesn't.
+///
+/// Unlike a direct release, no commit asked for this one: a version already
+/// tagged on another branch skips the dependent instead of failing the run.
+fn cascaded_version(
+    pkg: &Package,
+    tag_info: &PkgTagInfo,
+    tag_index: &git::TagIndex,
+    branch_ctx: &BranchContext,
+) -> Result<Result<Version, String>> {
+    if outside_maintenance_range(tag_info, branch_ctx) {
+        return Ok(Err(format!(
+            "outside maintenance range for branch '{}'",
+            branch_ctx.branch_name
+        )));
+    }
+    let version = propagated_next_version(&tag_info.current_version, branch_ctx)?;
+    if version.pre.is_empty() && tag_index.version_exists(&pkg.name, &version) {
+        return Ok(Err(format!(
+            "version {version} already exists as a tag on another branch"
+        )));
+    }
+    Ok(Ok(version))
+}
+
 /// Recursively propagate releases through the reverse dependency graph.
 fn propagate_to_dependents(
     releases: &mut Vec<PackageRelease>,
@@ -443,12 +545,7 @@ fn propagate_to_dependents(
     tag_index: &git::TagIndex,
     branch_ctx: &BranchContext,
 ) -> Result<()> {
-    let mut reverse_deps: HashMap<&str, Vec<usize>> = HashMap::new();
-    for (i, pkg) in packages.iter().enumerate() {
-        for dep_name in pkg.local_dependencies.keys() {
-            reverse_deps.entry(dep_name.as_str()).or_default().push(i);
-        }
-    }
+    let reverse_deps = reverse_dependencies(packages);
 
     let mut released: HashSet<String> = releases.iter().map(|r| r.package_name.clone()).collect();
 
@@ -469,38 +566,21 @@ fn propagate_to_dependents(
             }
 
             let tag_info = &tag_infos[dep_idx];
-
-            // Like the direct-release filter in `determine_releases`, dependents
-            // outside a maintenance branch's range must not receive cascaded bumps.
-            if branch_ctx.maintenance
-                && let Some(ref range) = branch_ctx.maintenance_range
-                && !version_in_maintenance_range(&tag_info.current_version, range)
-            {
-                released.insert(dep_pkg.name.clone());
-                eprintln!(
-                    "  [version] Skipping cascade to '{}' v{}: outside maintenance range for branch '{}'",
-                    dep_pkg.name, tag_info.current_version, branch_ctx.branch_name
-                );
-                continue;
-            }
-
             released.insert(dep_pkg.name.clone());
 
-            let next_version = propagated_next_version(&tag_info.current_version, branch_ctx)?;
-
-            // Unlike a direct release, a propagated bump was never asked for by
-            // any commit — on a collision with a tag from another branch, skip
-            // the dependent with a warning instead of failing the whole run.
-            if next_version.pre.is_empty() && tag_index.version_exists(&dep_pkg.name, &next_version)
-            {
-                eprintln!(
-                    "  [version] Skipping cascade to '{}': version {} already exists as a tag on another branch (dependency chain: {})",
-                    dep_pkg.name,
-                    next_version,
-                    chain.join(" -> ")
-                );
-                continue;
-            }
+            let next_version = match cascaded_version(dep_pkg, tag_info, tag_index, branch_ctx)? {
+                Ok(version) => version,
+                Err(reason) => {
+                    eprintln!(
+                        "  [version] Skipping cascade to '{}' v{}: {} (dependency chain: {})",
+                        dep_pkg.name,
+                        tag_info.current_version,
+                        reason,
+                        chain.join(" -> ")
+                    );
+                    continue;
+                }
+            };
 
             let mut next_chain = chain.clone();
             next_chain.push(dep_pkg.name.clone());
@@ -640,6 +720,16 @@ fn version_in_maintenance_range(v: &Version, range: &MaintenanceRange) -> bool {
         MaintenanceRange::Major(maj) => v.major == *maj,
         MaintenanceRange::MajorMinor(maj, min) => v.major == *maj && v.minor == *min,
     }
+}
+
+/// Whether a maintenance branch must leave a package alone, as its version is
+/// outside the branch's range.
+fn outside_maintenance_range(tag_info: &PkgTagInfo, branch_ctx: &BranchContext) -> bool {
+    branch_ctx.maintenance
+        && branch_ctx
+            .maintenance_range
+            .as_ref()
+            .is_some_and(|range| !version_in_maintenance_range(&tag_info.current_version, range))
 }
 
 fn calculate_maintenance_version(

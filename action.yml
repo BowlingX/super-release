@@ -18,11 +18,17 @@ inputs:
   preview:
     description: Render a PR release preview (post/update a sticky comment) instead of releasing.
     default: 'false'
+  plan:
+    description: Put the release plan into the `plan` output as JSON instead of releasing. Never comments; `preview` is ignored.
+    default: 'false'
+  since:
+    description: 'With `plan` or `preview`: keep only the packages that would still be released if this commit had been their last release.'
+    required: false
   package:
     description: Filter to a specific package.
     required: false
   base:
-    description: 'Base branch to evaluate the preview against (default: the PR base branch).'
+    description: 'Base branch to evaluate the preview or plan against (default: the PR base branch).'
     required: false
   working-directory:
     description: 'Repository root to operate on (default: the checkout root).'
@@ -34,6 +40,10 @@ inputs:
     description: Extra raw CLI flags passed through verbatim
     required: false
 
+outputs:
+  plan:
+    description: 'With `plan: true`, the release plan as one line of JSON.'
+
 runs:
   using: docker
   image: docker://ghcr.io/bowlingx/super-release:v1
@@ -42,6 +52,8 @@ runs:
     INPUT_CONFIG: ${{ inputs.config }}
     INPUT_DRY_RUN: ${{ inputs.dry-run }}
     INPUT_PREVIEW: ${{ inputs.preview }}
+    INPUT_PLAN: ${{ inputs.plan }}
+    INPUT_SINCE: ${{ inputs.since }}
     INPUT_PACKAGE: ${{ inputs.package }}
     INPUT_BASE: ${{ inputs.base }}
     INPUT_WORKING_DIRECTORY: ${{ inputs.working-directory }}

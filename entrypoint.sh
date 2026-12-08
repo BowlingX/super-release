@@ -33,11 +33,24 @@ fi
 
 # Append input-derived flags to any args already passed
 [ "${INPUT_DRY_RUN:-}" = "true" ] && set -- "$@" --dry-run
-[ "${INPUT_PREVIEW:-}" = "true" ] && set -- "$@" --preview
+if [ "${INPUT_PLAN:-}" = "true" ]; then
+  set -- "$@" --preview --json
+elif [ "${INPUT_PREVIEW:-}" = "true" ]; then
+  set -- "$@" --preview
+fi
 [ "${INPUT_DANGEROUSLY_SKIP_CONFIG_CHECK:-}" = "true" ] && set -- "$@" --dangerously-skip-config-check
 [ -n "${INPUT_CONFIG:-}" ] && set -- "$@" --config "$INPUT_CONFIG"
 [ -n "${INPUT_PACKAGE:-}" ] && set -- "$@" --package "$INPUT_PACKAGE"
 [ -n "${INPUT_BASE:-}" ] && set -- "$@" --base "$INPUT_BASE"
+[ -n "${INPUT_SINCE:-}" ] && set -- "$@" --since "$INPUT_SINCE"
 [ -n "${INPUT_WORKING_DIRECTORY:-}" ] && set -- "$@" -C "$INPUT_WORKING_DIRECTORY"
+
+# The plan is one line of JSON: print it and make it the action's output.
+if [ "${INPUT_PLAN:-}" = "true" ]; then
+  plan="$(super-release "$@")"
+  printf '%s\n' "$plan"
+  [ -z "${GITHUB_OUTPUT:-}" ] || printf 'plan=%s\n' "$plan" >> "$GITHUB_OUTPUT"
+  exit 0
+fi
 
 exec super-release "$@"

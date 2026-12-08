@@ -59,6 +59,17 @@ pub struct Cli {
     #[arg(long)]
     pub no_comment: bool,
 
+    /// With --preview, print the release plan as one line of JSON instead of
+    /// Markdown. Never posts a PR comment.
+    #[arg(long, requires = "preview")]
+    pub json: bool,
+
+    /// With --preview, keep only the packages that would still be released if
+    /// this commit had been their last release. Their versions and notes stay
+    /// those since the last release.
+    #[arg(long, value_name = "COMMIT", requires = "preview")]
+    pub since: Option<String>,
+
     /// Filter to a specific package (used with --show-next-version)
     #[arg(long, short = 'p')]
     pub package: Option<String>,

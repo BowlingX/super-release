@@ -104,6 +104,21 @@ set `base` to the branch the release will actually run from:
     GITHUB_TOKEN: ${{ github.token }}
 ```
 
+To use the next version in your own steps, set `plan: true`. The action then changes nothing, comments nowhere and puts
+the [release plan](#--json) into its `plan` output:
+
+```yaml
+- id: next
+  uses: bowlingx/super-release@v1
+  with:
+    plan: true
+    base: main
+- if: fromJSON(steps.next.outputs.plan).releases[0]
+  run: echo "$VERSION"
+  env:
+    VERSION: ${{ fromJSON(steps.next.outputs.plan).releases[0].next_version }}
+```
+
 To re-render the preview as soon as someone writes, edits or deletes an
 [`@super-release release-notes`](#release-notes-from-pr-comments) comment (instead of on the next push), add a
 comment-triggered job:
@@ -153,12 +168,20 @@ preview only reads files and git history, keeps `template_file` inside the repos
 | `github-token`                  | `${{ github.token }}` | Token for the GitHub API (releases, comments).         |
 | `dry-run`                       | `false`               | Show what would happen without making changes.         |
 | `preview`                       | `false`               | Post/update a PR preview comment instead of releasing. |
+| `plan`                          | `false`               | Output the release plan instead of releasing.          |
+| `since`                         |                       | [`--since`](#--since) commit for `preview` and `plan`. |
 | `config`                        |                       | Path to the config file (default `.release.yaml`).     |
 | `package`                       |                       | Filter to a specific package.                          |
-| `base`                          |                       | Base branch for `preview` (default: the PR base).      |
+| `base`                          |                       | Base branch for `preview` and `plan` (default: PR's). |
 | `working-directory`             |                       | Repository root to operate on.                         |
 | `dangerously-skip-config-check` | `false`               | Skip config-schema validation.                         |
 | `args`                          |                       | Extra raw CLI flags (escape hatch).                    |
+
+### Outputs
+
+| Output | Description                                                                |
+|--------|----------------------------------------------------------------------------|
+| `plan` | With `plan: true`, the [release plan](#--json) as JSON. Otherwise not set. |
 
 **Requirements**
 
@@ -219,6 +242,8 @@ Options:
       --repo <OWNER/NAME>      GitHub repository for --preview (auto-detected)
       --base <BRANCH>          Base branch to evaluate --preview against
       --no-comment             With --preview, print Markdown instead of commenting
+      --json                   With --preview, print the release plan as JSON
+      --since <COMMIT>         With --preview, skip packages without news since then
   -p, --package <PACKAGE>      Filter to a specific package (for --show-next-version)
   -v, --verbose                Verbose output
       --dangerously-skip-config-check
@@ -257,6 +282,52 @@ The preview evaluates the PR against its **base** branch and reflects the commit
 release may differ after a squash-merge. Requires `pull-requests: write` permission and a full checkout
 (`fetch-depth: 0`). A ready-to-use workflow lives in
 [`.github/workflows/pr-preview.yml`](.github/workflows/pr-preview.yml).
+
+#### `--json`
+
+Prints the preview as one line of JSON for scripts, and never comments. It needs no pull request, so it also works on a
+push to an integration branch:
+
+```bash
+super-release --preview --base main --json
+```
+
+```json
+{
+  "base": "main",
+  "head": "47504c2d1bfc18d3256fbe6d7c3df19a4689a540",
+  "releases": [
+    {
+      "package": "@acme/core",
+      "is_root": false,
+      "current_version": "0.8.0",
+      "next_version": "0.9.0",
+      "bump": "minor",
+      "tag": "@acme/core/v0.9.0",
+      "propagated_from": null,
+      "notes": "## [0.9.0] - 2026-12-08\n\n### 🚀 Features\n..."
+    }
+  ]
+}
+```
+
+- `releases` is empty when there is nothing to release.
+- `bump` is `major`, `minor` or `patch`.
+- `propagated_from` lists the dependency chain behind a release that no commit of its own caused, else it is `null`.
+- `notes` is the package's changelog section, or `null` when no `changelog` step covers it. With a token, it includes
+  the [notes from PR comments](#release-notes-from-pr-comments). Notes that fail to render are an error.
+
+New fields may be added, so ignore those you don't know.
+
+#### `--since`
+
+`--since <commit>` keeps only the packages that would still be released if that commit had been their last release. Their
+versions and notes stay those since the actual last release. Use it to skip a preview build when nothing relevant
+happened since the previous one:
+
+```bash
+super-release --preview --base main --json --since "$LAST_BUILD"
+```
 
 ## Release notes from PR comments
 

@@ -118,6 +118,12 @@ fn main() -> Result<()> {
         });
     }
 
+    // Before the HEAD branch gate, as a PR branch is usually not a configured
+    // release branch. Only a JSON plan is printed without packages.
+    if cli.preview && (cli.json || !packages.is_empty()) {
+        return run::run_preview(&cli, &repo, &repo_root, &cfg, &packages);
+    }
+
     if packages.is_empty() && skipped.is_empty() {
         if !quiet {
             printfl!("{}", style("No packages found.").yellow());
@@ -163,11 +169,6 @@ fn main() -> Result<()> {
             printfl!("{}", style("No packages found.").yellow());
         }
         return Ok(());
-    }
-
-    // Must run before the HEAD branch gate: a PR branch is usually not a configured release branch, and preview must not be gated out.
-    if cli.preview {
-        return run::run_preview(&cli, &repo, &repo_root, &cfg, &packages);
     }
 
     let Some(branch_ctx) = config::resolve_branch_context(&repo, &cfg)? else {
