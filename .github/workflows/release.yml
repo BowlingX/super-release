@@ -23,7 +23,17 @@ jobs:
   release:
     name: Release
     runs-on: ubuntu-latest
-    if: ${{ github.event.workflow_run.conclusion == 'success' }}
+    # Only for the commit the binaries were built from: with a newer one on the
+    # branch, that commit's own CI run releases. Never for pull requests, whose
+    # binaries are not ours.
+    if: >-
+      github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.event == 'push' &&
+      github.event.workflow_run.head_sha == github.sha
+    outputs:
+      # Empty when there is no release of the super-release package.
+      version: ${{ steps.image.outputs.version }}
+      digest: ${{ steps.build.outputs.digest }}
     steps:
       - uses: actions/checkout@v6.1.0
         with:
@@ -53,39 +63,26 @@ jobs:
           find artifacts -name '*.sha256' -exec cp {} packages/super-release/bin/ \;
           ls -la packages/super-release/bin/*.sha256
 
-      - name: Run super-release
-        id: run
-        run: |
-          git config user.name "github-actions[bot]"
-          git config user.email "github-actions[bot]@users.noreply.github.com"
-          before="$(git rev-parse HEAD)"
-          ./artifacts/super-release
-          if [ "$(git rev-parse HEAD)" != "$before" ]; then
-            echo "released=true" >> "$GITHUB_OUTPUT"
-          fi
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-
-      # ---- Publish the Docker image + move the vN tag, only if a release happened ----
+      # ---- The image comes first: the release commit's action.yml names its digest ----
 
       - name: Resolve image version
-        id: img
-        if: steps.run.outputs.released == 'true'
+        id: image
         run: |
-          v="$(node -p "require('./packages/super-release/package.json').version")"
-          echo "version=$v" >> "$GITHUB_OUTPUT"
-          echo "major=${v%%.*}" >> "$GITHUB_OUTPUT"
+          next="$(./artifacts/super-release --show-next-version -p super-release)"
+          if [ "$next" != "$(node -p "require('./packages/super-release/package.json').version")" ]; then
+            echo "version=$next" >> "$GITHUB_OUTPUT"
+          fi
 
       - name: Set up QEMU
-        if: steps.run.outputs.released == 'true'
+        if: steps.image.outputs.version
         uses: docker/setup-qemu-action@v4.4.0
 
       - name: Set up Docker Buildx
-        if: steps.run.outputs.released == 'true'
+        if: steps.image.outputs.version
         uses: docker/setup-buildx-action@v4.4.1
 
       - name: Log in to GHCR
-        if: steps.run.outputs.released == 'true'
+        if: steps.image.outputs.version
         uses: docker/login-action@v4.7.0
         with:
           registry: ghcr.io
@@ -93,23 +90,56 @@ jobs:
           password: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Build and push image
-        if: steps.run.outputs.released == 'true'
+        id: build
+        if: steps.image.outputs.version
         uses: docker/build-push-action@v7.4.0
         with:
           context: .
           platforms: linux/amd64,linux/arm64
           push: true
           build-args: |
-            SR_VERSION=${{ steps.img.outputs.version }}
+            SR_VERSION=${{ steps.image.outputs.version }}
           tags: |
-            ghcr.io/bowlingx/super-release:${{ steps.img.outputs.version }}
-            ghcr.io/bowlingx/super-release:v${{ steps.img.outputs.major }}
-            ghcr.io/bowlingx/super-release:latest
+            ghcr.io/bowlingx/super-release:${{ steps.image.outputs.version }}
             ghcr.io/bowlingx/super-release:sha-${{ github.sha }}
 
-      - name: Move major (vN) tag for the Action
-        if: steps.run.outputs.released == 'true'
+      - name: Run super-release
         run: |
-          major="v${{ steps.img.outputs.major }}"
-          git tag -f "$major"
-          git push -f origin "$major"
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          ./artifacts/super-release
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          IMAGE_DIGEST: ${{ steps.build.outputs.digest }}
+
+  # A job of its own, so that "Re-run failed jobs" repairs it.
+  move-tags:
+    name: Move tags
+    needs: release
+    if: needs.release.outputs.version
+    runs-on: ubuntu-latest
+    env:
+      VERSION: ${{ needs.release.outputs.version }}
+      DIGEST: ${{ needs.release.outputs.digest }}
+    steps:
+      - uses: actions/checkout@v6.1.0
+        with:
+          fetch-depth: 0
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v4.7.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Move the image tags
+        run: |
+          image=ghcr.io/bowlingx/super-release
+          docker buildx imagetools create -t "$image:v${VERSION%%.*}" -t "$image:latest" "$image@$DIGEST"
+
+      - name: Move the action's major tag
+        run: |
+          major="v${VERSION%%.*}"
+          git tag -f "$major" "super-release/v$VERSION^{}"
+          git push -f origin "refs/tags/$major"
