@@ -169,8 +169,9 @@ preview only reads files and git history, keeps `template_file` inside the repos
   any npm workflow: `actions/setup-node` with `registry-url` plus `NODE_AUTH_TOKEN`,
   or an `.npmrc`.
 
-Pin to a major with `@v1`; the action resolves the matching `:v1` image (latest
-1.x). For a fully pinned image, use the [Docker](#docker) usage with a `:X.Y.Z` tag.
+Pin to a major with `@v1`, which moves with every 1.x release. Every release of the action names its own image by
+version and digest, so an exact tag or commit of the action pins the image too. Releases up to `v1.18.1` still run the
+latest 1.x image.
 
 ## Docker
 

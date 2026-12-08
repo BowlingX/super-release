@@ -23,6 +23,15 @@ steps:
   - name: changelog
     packages:
       - 'super-release-root'
+  # Pins the action to the image the workflow built. Before `npm`, so that a
+  # missing digest stops the release before anything is published.
+  - name: exec
+    packages:
+      - 'super-release'
+    options:
+      prepare_cmd: 'sed -i"" -e "s|^  image: .*|  image: docker://ghcr.io/bowlingx/super-release:{version}@${IMAGE_DIGEST:?}|" action.yml'
+      files:
+        - action.yml
   - name: npm
     options:
       provenance: true
