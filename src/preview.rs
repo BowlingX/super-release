@@ -66,6 +66,9 @@ pub fn plan_releases(
                 notes,
             })
         })
+        // In two steps, so that the first failure in plan order is reported.
+        .collect::<Vec<_>>()
+        .into_iter()
         .collect()
 }
 
