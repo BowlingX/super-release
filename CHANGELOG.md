@@ -1,5 +1,18 @@
 # Changelog
 
+## [1.19.0] - 2026-12-08
+
+### 🚀 Features
+
+- A machine-readable release plan with `--preview --json` and `--since`
+
+### 🚜 Refactor
+
+- Report the first package whose notes fail to render
+
+### ⚙️ Miscellaneous Tasks
+
+- Build the image before the release and pin the action to it
 ## [1.18.1] - 2026-11-25
 
 ### 🐛 Bug Fixes

@@ -46,7 +46,7 @@ outputs:
 
 runs:
   using: docker
-  image: docker://ghcr.io/bowlingx/super-release:v1
+  image: docker://ghcr.io/bowlingx/super-release:1.20.0@sha256:ed76dd04c7dc502cd16556c8b71db69040bd33c149990f957651efb28a694a72
   env:
     INPUT_GITHUB_TOKEN: ${{ inputs.github-token }}
     INPUT_CONFIG: ${{ inputs.config }}
