@@ -215,18 +215,31 @@ pub fn show_next_version(
     Ok(())
 }
 
-/// GitHub attribution and PR-comment notes for `releases`. `head` is the released
-/// commit (first-time contributors, the merged release PR); `current_pr` the
-/// previewed one. Best-effort: a failure warns and the notes fall back to commits.
+/// What [`release_metadata`] reads besides the released commits and their PRs.
+enum Lookup<'a> {
+    /// A release of this commit: the merged release PR and first-time contributors.
+    Release(Option<&'a str>),
+    /// A plan for this commit: the same PR, but a plan credits nobody.
+    Plan(Option<&'a str>),
+    /// A preview of this PR, whose head isn't merged yet.
+    PullRequest(Option<i64>),
+}
+
+/// GitHub attribution and PR-comment notes for `releases`. Best-effort: a
+/// failure warns and the notes fall back to commits.
 fn release_metadata(
     token: &str,
     api_url: Option<&str>,
     gh_repo: &forge::RepoRef,
     cfg: &config::Config,
     releases: &[version::PackageRelease],
-    head: Option<&str>,
-    current_pr: Option<i64>,
+    lookup: Lookup,
 ) -> Option<pr_notes::ReleaseMetadata> {
+    let (credited_head, head, current_pr) = match lookup {
+        Lookup::Release(head) => (head, head, None),
+        Lookup::Plan(head) => (None, head, None),
+        Lookup::PullRequest(id) => (None, None, id),
+    };
     let forge = forge::github::GitHubForge;
     let mut shas: Vec<String> = releases
         .iter()
@@ -236,7 +249,7 @@ fn release_metadata(
     shas.sort();
     shas.dedup();
     let attribution = forge
-        .release_attribution(token, api_url, gh_repo, head, &shas)
+        .release_attribution(token, api_url, gh_repo, credited_head, &shas)
         .inspect_err(|e| {
             eprintln!(
                 "  [github] Warning: could not fetch GitHub metadata, release notes credit no contributors or PRs and ignore PR comments: {:#}",
@@ -308,8 +321,7 @@ pub fn fetch_release_metadata(
         &gh_repo,
         cfg,
         &noted,
-        git::head_sha(repo).as_deref(),
-        None,
+        Lookup::Release(git::head_sha(repo).as_deref()),
     )?;
 
     let mut from_prs: Vec<i64> = noted
@@ -332,9 +344,10 @@ pub fn fetch_release_metadata(
     Some(meta)
 }
 
-/// Where the preview reads the PR from and comments to.
+/// Where the preview reads pull requests from and comments to.
 struct PreviewRemote {
-    pr_id: String,
+    /// The previewed PR; only a JSON plan goes without one.
+    pr_id: Option<String>,
     token: String,
     repo_ref: forge::RepoRef,
     api_url: Option<String>,
@@ -361,46 +374,50 @@ fn preview_repo_ref(
     }
 }
 
-/// Render a release preview for a PR, posting it as a sticky comment or printing the Markdown; makes no changes to the repo.
-pub fn run_preview(
+/// Markdown needs a token and a PR to comment on. A JSON plan reads the written
+/// notes from the PRs of its commits, so there the token is enough.
+fn preview_remote(
+    cli: &Cli,
+    forge: &dyn forge::Forge,
+    repo: &git2::Repository,
+    cfg: &config::Config,
+    pr_ctx: Option<&forge::PrContext>,
+) -> Result<Option<PreviewRemote>> {
+    let pr_id = cli.pr.clone().or_else(|| pr_ctx.map(|c| c.id.clone()));
+    if pr_id.is_none() && !cli.json {
+        return Ok(None);
+    }
+    let Some(token) = forge.token() else {
+        return Ok(None);
+    };
+    match preview_repo_ref(cli, forge, repo, cfg) {
+        Ok(repo_ref) => Ok(Some(PreviewRemote {
+            api_url: github_api_url(forge, cfg, &repo_ref),
+            pr_id,
+            token,
+            repo_ref,
+        })),
+        Err(e) if cli.no_comment || cli.json => {
+            eprintln!("Warning: not reading pull requests: {:#}", e);
+            Ok(None)
+        }
+        Err(e) => Err(e),
+    }
+}
+
+/// The releases of merging HEAD into `base_branch`, narrowed by `--since`.
+fn preview_releases(
     cli: &Cli,
     repo: &git2::Repository,
     repo_root: &std::path::Path,
     cfg: &config::Config,
     packages: &[package::Package],
-) -> Result<()> {
-    let forge = forge::resolve_forge(repo, &cfg.git.remote);
-    let pr_ctx = forge.detect_pr_context();
-    let pr_id = cli
-        .pr
-        .clone()
-        .or_else(|| pr_ctx.as_ref().map(|c| c.id.clone()));
-
-    // Reading and commenting on the PR need a PR and a token.
-    let remote = match (pr_id, forge.token()) {
-        (Some(pr_id), Some(token)) => match preview_repo_ref(cli, forge.as_ref(), repo, cfg) {
-            Ok(repo_ref) => Some(PreviewRemote {
-                api_url: github_api_url(forge.as_ref(), cfg, &repo_ref),
-                pr_id,
-                token,
-                repo_ref,
-            }),
-            Err(e) if cli.no_comment => {
-                eprintln!("Warning: not reading the pull request: {:#}", e);
-                None
-            }
-            Err(e) => return Err(e),
-        },
-        _ => None,
-    };
-
-    let base_branch =
-        preview_base_branch(cli, forge.as_ref(), pr_ctx.as_ref(), remote.as_ref(), cfg);
-
+    base_branch: &str,
+) -> Result<Vec<version::PackageRelease>> {
     // Fall back to a plain stable context when the base isn't a configured release branch, so the preview still reflects the commit bumps.
-    let branch_ctx = config::resolve_named_branch_context(&cfg.branches, &base_branch)?
+    let branch_ctx = config::resolve_named_branch_context(&cfg.branches, base_branch)?
         .unwrap_or_else(|| config::BranchContext {
-            branch_name: base_branch.clone(),
+            branch_name: base_branch.to_string(),
             prerelease: None,
             maintenance: false,
             maintenance_range: None,
@@ -411,11 +428,33 @@ pub fn run_preview(
     // Previews check out PR heads, so HEAD is not the release branch's tip:
     // what that branch has released since counts as released.
     let head = version::Head::Preview {
-        release_tip: git::branch_tip(repo, &cfg.git.remote, &base_branch),
+        release_tip: git::branch_tip(repo, &cfg.git.remote, base_branch),
+        since: cli
+            .since
+            .as_deref()
+            .map(|revision| git::resolve_commit(repo, revision).context("--since"))
+            .transpose()?,
     };
     let mut releases =
         version::determine_releases(repo, repo_root, packages, cfg, &branch_ctx, head)?;
     apply_branch_package_filter(&mut releases, &branch_ctx);
+    Ok(releases)
+}
+
+/// Render a release preview: print it as JSON, post it as a sticky PR comment or print the Markdown; makes no changes to the repo.
+pub fn run_preview(
+    cli: &Cli,
+    repo: &git2::Repository,
+    repo_root: &std::path::Path,
+    cfg: &config::Config,
+    packages: &[package::Package],
+) -> Result<()> {
+    let forge = forge::resolve_forge(repo, &cfg.git.remote);
+    let pr_ctx = forge.detect_pr_context();
+    let remote = preview_remote(cli, forge.as_ref(), repo, cfg, pr_ctx.as_ref())?;
+    let base_branch =
+        preview_base_branch(cli, forge.as_ref(), pr_ctx.as_ref(), remote.as_ref(), cfg);
+    let releases = preview_releases(cli, repo, repo_root, cfg, packages, &base_branch)?;
 
     // Only preview notes for packages a `changelog` step would cover on this branch, mirroring the per-step branch + package filtering.
     let notes_packages: std::collections::HashSet<String> = releases
@@ -427,9 +466,12 @@ pub fn run_preview(
 
     let changelog_template = preview_changelog_template(repo_root, cfg, &base_branch);
 
+    let head = git::head_sha(repo);
+    // JSON only has the notes; Markdown also lists the ignored comments.
+    let reads_comments = !cli.json || !notes_packages.is_empty();
     let meta = remote
         .as_ref()
-        .filter(|_| cfg.release_notes.pr_comments)
+        .filter(|_| cfg.release_notes.pr_comments && reads_comments)
         .and_then(|r| {
             release_metadata(
                 &r.token,
@@ -437,11 +479,28 @@ pub fn run_preview(
                 &r.repo_ref,
                 cfg,
                 &noted,
-                // The PR head isn't merged yet, and previews credit no contributors.
-                None,
-                r.pr_id.parse().ok(),
+                match &r.pr_id {
+                    Some(id) => Lookup::PullRequest(id.parse().ok()),
+                    None => Lookup::Plan(head.as_deref()),
+                },
             )
         });
+
+    if cli.json {
+        let plan = preview::PreviewPlan {
+            base: base_branch,
+            head,
+            releases: preview::plan_releases(
+                &releases,
+                &notes_packages,
+                changelog_template.as_deref(),
+                cfg,
+                meta.as_ref(),
+            )?,
+        };
+        println!("{}", serde_json::to_string(&plan)?);
+        return Ok(());
+    }
 
     let markdown = preview::render_preview_markdown(
         &releases,
@@ -452,7 +511,11 @@ pub fn run_preview(
     );
 
     // Comment only with both a PR and a token; otherwise print for piping.
-    let Some(r) = remote.filter(|_| !cli.no_comment) else {
+    let Some((r, pr_id)) = remote
+        .as_ref()
+        .filter(|_| !cli.no_comment)
+        .and_then(|r| Some((r, r.pr_id.as_deref()?)))
+    else {
         println!("{}", markdown);
         return Ok(());
     };
@@ -460,7 +523,7 @@ pub fn run_preview(
         &r.token,
         r.api_url.as_deref(),
         &r.repo_ref,
-        &r.pr_id,
+        pr_id,
         preview::PREVIEW_MARKER,
         &markdown,
     )?;
@@ -469,13 +532,13 @@ pub fn run_preview(
         action.verb(),
         r.repo_ref.owner,
         r.repo_ref.repo,
-        r.pr_id
+        pr_id
     );
 
     if let (Some(comment_id), Some(meta)) =
         (pr_ctx.as_ref().and_then(|c| c.comment_id), meta.as_ref())
     {
-        react_to_directive(forge.as_ref(), &r, comment_id, meta);
+        react_to_directive(forge.as_ref(), r, comment_id, meta);
     }
 
     Ok(())
@@ -500,8 +563,9 @@ fn preview_base_branch(
         })
         .or_else(|| {
             let r = remote?;
+            let pr_id = r.pr_id.as_deref()?;
             forge
-                .pull_request_base_ref(&r.token, r.api_url.as_deref(), &r.repo_ref, &r.pr_id)
+                .pull_request_base_ref(&r.token, r.api_url.as_deref(), &r.repo_ref, pr_id)
                 .inspect_err(|e| {
                     eprintln!("Warning: could not look up the PR base branch: {:#}", e);
                 })

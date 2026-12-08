@@ -237,25 +237,44 @@ impl CommitSet {
 }
 
 impl CommitWalk {
-    pub fn empty_set(&self) -> CommitSet {
+    fn empty_set(&self) -> CommitSet {
         CommitSet(vec![0; self.parents.len().div_ceil(64)])
     }
 
-    /// `oid` and the commits of the walk reachable from it; `None` when the
-    /// walk did not read `oid`.
+    /// `oids` and the commits of the walk reachable from them; one the walk did
+    /// not read adds nothing.
     ///
     /// A release boundary must be applied with this, not with the position of
     /// the boundary commit in the walk: after a merge, commits that are not
     /// part of the tagged release can be listed behind the tagged commit.
-    pub fn reachable_from(&self, oid: git2::Oid) -> Option<CommitSet> {
+    pub fn reachable_from(&self, oids: &[git2::Oid]) -> CommitSet {
         let mut set = self.empty_set();
-        let mut stack = vec![*self.position_of.get(&oid)?];
+        let mut stack: Vec<u32> = oids
+            .iter()
+            .filter_map(|oid| self.position_of.get(oid).copied())
+            .collect();
         while let Some(next) = stack.pop() {
             if set.insert(next) {
                 stack.extend(&self.parents[next as usize]);
             }
         }
-        Some(set)
+        set
+    }
+
+    /// The commits of the walk that both `a` and `b` contain. Neither has to be
+    /// in the walk: a merge base it did not read is behind its boundary, and so
+    /// is everything that one contains.
+    pub fn shared_history(
+        &self,
+        repo: &Repository,
+        a: git2::Oid,
+        b: git2::Oid,
+    ) -> Result<CommitSet> {
+        match repo.merge_bases(a, b) {
+            Ok(bases) => Ok(self.reachable_from(&bases)),
+            Err(e) if e.code() == git2::ErrorCode::NotFound => Ok(self.empty_set()),
+            Err(e) => Err(e).context("Failed to find the merge base"),
+        }
     }
 
     /// `oid` and the commits of the walk it is reachable from; `None` when the
@@ -601,6 +620,15 @@ pub fn check_branch_up_to_date(
     }
 
     Ok(())
+}
+
+/// The commit a revision (a SHA, tag or branch) names.
+pub fn resolve_commit(repo: &Repository, revision: &str) -> Result<git2::Oid> {
+    let commit = repo
+        .revparse_single(revision)
+        .and_then(|object| object.peel_to_commit())
+        .with_context(|| format!("'{revision}' is not a commit in this repository"))?;
+    Ok(commit.id())
 }
 
 /// The full SHA of the commit HEAD points at; `None` on an unborn branch.

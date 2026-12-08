@@ -2,7 +2,8 @@ use assert_cmd::Command;
 use std::path::Path;
 use std::process;
 
-pub fn git(dir: &Path, args: &[&str]) {
+/// Run git and return its trimmed stdout.
+pub fn git(dir: &Path, args: &[&str]) -> String {
     let output = process::Command::new("git")
         .args(args)
         .current_dir(dir)
@@ -15,6 +16,7 @@ pub fn git(dir: &Path, args: &[&str]) {
             String::from_utf8_lossy(&output.stderr)
         );
     }
+    String::from_utf8_lossy(&output.stdout).trim().to_string()
 }
 
 pub fn super_release_bin() -> Command {

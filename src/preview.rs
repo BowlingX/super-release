@@ -1,8 +1,12 @@
-//! Renders a Markdown "release preview" for a pull request: the next version
-//! per package and a collapsible preview of each package's release notes.
+//! Renders a "release preview": the next version per package and a preview of
+//! each package's release notes, as Markdown for a pull request or as JSON.
 
 use std::collections::HashSet;
 use std::fmt::Write;
+
+use anyhow::{Context, Result};
+use rayon::prelude::*;
+use serde::Serialize;
 
 use crate::config::Config;
 use crate::notes::generate_release_notes;
@@ -11,6 +15,73 @@ use crate::version::PackageRelease;
 
 /// Stable HTML marker used to find and update the sticky preview comment.
 pub const PREVIEW_MARKER: &str = "<!-- super-release:preview -->";
+
+/// The release preview for machines. Fields may be added, never changed.
+#[derive(Debug, Serialize)]
+pub struct PreviewPlan {
+    /// The release branch the preview was evaluated against.
+    pub base: String,
+    /// The previewed commit; `None` on an unborn branch.
+    pub head: Option<String>,
+    pub releases: Vec<PlannedRelease>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct PlannedRelease {
+    package: String,
+    is_root: bool,
+    current_version: String,
+    next_version: String,
+    bump: String,
+    tag: String,
+    /// The dependency chain that caused the release, if no commit did.
+    propagated_from: Option<Vec<String>>,
+    /// `None` for a package no `changelog` step covers.
+    notes: Option<String>,
+}
+
+/// The entries of a [`PreviewPlan`], from what [`render_preview_markdown`] takes.
+/// Unlike there, notes that fail to render are an error.
+pub fn plan_releases(
+    releases: &[PackageRelease],
+    notes_packages: &HashSet<String>,
+    changelog_template: Option<&str>,
+    cfg: &Config,
+    meta: Option<&ReleaseMetadata>,
+) -> Result<Vec<PlannedRelease>> {
+    releases
+        .par_iter()
+        .map(|r| {
+            let notes = render_notes(r, notes_packages, changelog_template, meta)
+                .transpose()
+                .with_context(|| format!("rendering the release notes of '{}'", r.package_name))?;
+            Ok(PlannedRelease {
+                package: r.package_name.clone(),
+                is_root: r.is_root,
+                current_version: r.current_version.to_string(),
+                next_version: r.next_version.to_string(),
+                bump: r.bump.to_string(),
+                tag: cfg.format_tag(&r.package_name, &r.next_version, r.is_root),
+                propagated_from: r.propagated_from.clone(),
+                notes,
+            })
+        })
+        .collect()
+}
+
+/// A release's notes; `None` when its package is not in `notes_packages`.
+fn render_notes(
+    release: &PackageRelease,
+    notes_packages: &HashSet<String>,
+    changelog_template: Option<&str>,
+    meta: Option<&ReleaseMetadata>,
+) -> Option<Result<String>> {
+    notes_packages.contains(&release.package_name).then(|| {
+        let written = meta.and_then(|m| m.notes_for(&release.package_name));
+        let notes = generate_release_notes(release, changelog_template, written)?;
+        Ok(notes.trim().to_string())
+    })
+}
 
 /// Render the release preview as Markdown; the first line is always [`PREVIEW_MARKER`] so the comment can be updated in place, and notes appear only for packages in `notes_packages`. `meta` adds the PR-comment notes.
 pub fn render_preview_markdown(
@@ -52,20 +123,15 @@ pub fn render_preview_markdown(
     }
     out.push('\n');
 
-    let notes_for = |r: &PackageRelease| meta.and_then(|m| m.notes_for(&r.package_name));
-
     for r in releases {
-        if !notes_packages.contains(&r.package_name) {
+        let Some(notes) = render_notes(r, notes_packages, changelog_template, meta) else {
             continue;
-        }
-        let notes = generate_release_notes(r, changelog_template, notes_for(r))
-            .unwrap_or_else(|e| format!("_Failed to render release notes: {}_", e));
+        };
+        let notes = notes.unwrap_or_else(|e| format!("_Failed to render release notes: {}_", e));
         let _ = write!(
             out,
             "<details>\n<summary><code>{}@{}</code> release notes</summary>\n\n{}\n\n</details>\n\n",
-            r.package_name,
-            r.next_version,
-            notes.trim()
+            r.package_name, r.next_version, notes
         );
     }
 
